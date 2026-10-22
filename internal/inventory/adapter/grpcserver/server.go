@@ -83,9 +83,10 @@ func toStatus(err error) error {
 
 func toProto(p domain.Product) *inventoryv1.Product {
 	return &inventoryv1.Product{
-		Id:         p.ID,
-		Name:       p.Name,
-		PriceCents: p.PriceCents,
-		Stock:      int32(p.Stock),
+		Id:                p.ID,
+		Name:              p.Name,
+		PriceCents:        p.PriceCents,
+		Stock:             int32(p.Stock),
+		LowStockThreshold: int32(p.LowStockThreshold),
 	}
 }

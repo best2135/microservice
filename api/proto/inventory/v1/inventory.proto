@@ -21,6 +21,8 @@ message Product {
   string name = 2;
   int64 price_cents = 3;
   int32 stock = 4;
+  // Added later: an old client simply ignores it (never reuse a number).
+  int32 low_stock_threshold = 5;
 }
 
 message GetProductRequest {
