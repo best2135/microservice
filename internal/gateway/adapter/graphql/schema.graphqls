@@ -1,0 +1,257 @@
+"""
+The shop, as one graph over the order, inventory, cart, customer, payment,
+shipping and notification services.
+
+Every call acts as the caller: send `Authorization: Bearer <token>` (for
+WebSocket subscriptions, put it in the connection_init payload). Money is in
+integer cents. Errors carry `extensions.code`: UNAUTHENTICATED, FORBIDDEN,
+NOT_FOUND, BAD_USER_INPUT, CONFLICT, UNAVAILABLE or INTERNAL.
+
+Evolving this schema: add fields, never remove or rename one that shipped;
+mark it @deprecated instead. Mobile apps that are months old still send
+yesterday's queries.
+"""
+schema {
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}
+
+scalar Time
+
+type Query {
+  "The catalogue (public)."
+  products: [Product!]!
+  "One product, or null if there's no such product (public)."
+  product(id: ID!): Product
+
+  "Your profile, or null until you've created one with updateProfile."
+  me: Customer
+  "Your cart, priced at current catalogue prices."
+  cart: Cart!
+  "Your orders, newest first."
+  orders(limit: Int = 20): [Order!]!
+  "One of your orders, or null if it doesn't exist or isn't yours."
+  order(id: ID!): Order
+  "What we've sent you."
+  notifications: [Notification!]!
+
+  "Admins: all coupons."
+  coupons: [Coupon!]!
+  "Admins: operational alerts such as low stock."
+  adminAlerts: [Notification!]!
+}
+
+type Mutation {
+  "Create or replace your profile. Orders ship to its address."
+  updateProfile(input: ProfileInput!): Customer!
+
+  "Set a product's quantity in your cart (0 removes it)."
+  setCartItem(productId: ID!, quantity: Int!): Cart!
+  setCartCoupon(code: String!): Cart!
+  clearCart: Boolean!
+  "Order everything in your cart. The order starts PENDING; subscribe to orderUpdated to follow it."
+  checkout: Order!
+
+  "Order directly, without a cart. idempotencyKey makes it safe to retry."
+  placeOrder(input: PlaceOrderInput!): Order!
+  "Cancel an order that hasn't shipped yet. Stock, payment and shipment are undone."
+  cancelOrder(id: ID!): Order!
+
+  "Admins: add a product."
+  createProduct(input: ProductInput!): Product!
+  "Admins: create a discount code."
+  createCoupon(input: CouponInput!): Coupon!
+}
+
+type Subscription {
+  """
+  The order now, then again every time its status, payment or shipment
+  changes, as the saga runs. Ends after 30 minutes; resubscribe to continue.
+  """
+  orderUpdated(id: ID!): Order!
+}
+
+type Product {
+  id: ID!
+  name: String!
+  priceCents: Int!
+  stock: Int!
+  lowStockThreshold: Int!
+  "Stock is at or below the threshold."
+  lowStock: Boolean!
+}
+
+type Customer {
+  id: ID!
+  name: String!
+  email: String!
+  shippingAddress: Address
+  createdAt: Time!
+  updatedAt: Time!
+}
+
+type Address {
+  name: String!
+  line1: String!
+  line2: String!
+  city: String!
+  postalCode: String!
+  "ISO 3166-1 alpha-2"
+  country: String!
+}
+
+type Cart {
+  items: [CartItem!]!
+  couponCode: String!
+  subtotalCents: Int!
+  updatedAt: Time!
+}
+
+type CartItem {
+  productId: ID!
+  name: String!
+  quantity: Int!
+  unitPriceCents: Int!
+  subtotalCents: Int!
+  "The product as it is now (stock, current price)."
+  product: Product
+}
+
+enum OrderStatus {
+  PENDING
+  AWAITING_PAYMENT
+  CONFIRMED
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  FAILED
+}
+
+type Order {
+  id: ID!
+  status: OrderStatus!
+  "Why it FAILED: out_of_stock, payment_declined, ..."
+  failureReason: String!
+  items: [OrderItem!]!
+  subtotalCents: Int!
+  couponCode: String!
+  discountCents: Int!
+  totalCents: Int!
+  shippingAddress: Address!
+  createdAt: Time!
+  updatedAt: Time!
+
+  "The payment, or null until the payment service has seen the order."
+  payment: Payment
+  "The shipment, or null until the shipping service has seen the order."
+  shipment: Shipment
+  "What we've told you about this order."
+  notifications: [Notification!]!
+}
+
+type OrderItem {
+  productId: ID!
+  "Name and price when ordered."
+  name: String!
+  quantity: Int!
+  unitPriceCents: Int!
+  subtotalCents: Int!
+  "The product as it is now."
+  product: Product
+}
+
+enum PaymentStatus {
+  AWAITING_STOCK
+  CHARGED
+  DECLINED
+  REFUNDED
+  CANCELLED
+}
+
+type Payment {
+  status: PaymentStatus!
+  amountCents: Int!
+  providerRef: String!
+  failureReason: String!
+  updatedAt: Time!
+}
+
+enum ShipmentStatus {
+  AWAITING_PAYMENT
+  PACKING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+}
+
+type Shipment {
+  status: ShipmentStatus!
+  carrier: String!
+  trackingNumber: String!
+  "When the courier moves it on next, while it's on its way."
+  nextStepAt: Time
+  updatedAt: Time!
+}
+
+type Notification {
+  id: ID!
+  orderId: ID!
+  kind: String!
+  message: String!
+  createdAt: Time!
+}
+
+type Coupon {
+  code: String!
+  percentOff: Int!
+  amountOffCents: Int!
+  minSubtotalCents: Int!
+  expiresAt: Time!
+  maxRedemptions: Int!
+  redemptions: Int!
+}
+
+input AddressInput {
+  name: String!
+  line1: String!
+  line2: String
+  city: String!
+  postalCode: String!
+  country: String!
+}
+
+input ProfileInput {
+  name: String!
+  email: String!
+  shippingAddress: AddressInput
+}
+
+input OrderLineInput {
+  productId: ID!
+  quantity: Int!
+}
+
+input PlaceOrderInput {
+  items: [OrderLineInput!]!
+  couponCode: String
+  idempotencyKey: String
+}
+
+input ProductInput {
+  name: String!
+  priceCents: Int!
+  stock: Int!
+  "Default: the inventory service's (5). 0 disables low-stock alerts."
+  lowStockThreshold: Int
+}
+
+input CouponInput {
+  code: String!
+  "Either percentOff or amountOffCents."
+  percentOff: Int
+  amountOffCents: Int
+  minSubtotalCents: Int
+  expiresAt: Time!
+  maxRedemptions: Int!
+}

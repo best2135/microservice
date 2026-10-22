@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -56,6 +57,35 @@ func (g Getter) Int64(key string, def int64) (int64, error) {
 		return 0, fmt.Errorf("env %s: %w", key, err)
 	}
 	return n, nil
+}
+
+// Bool parses true/false (also 1/0, t/f) or returns def when unset.
+func (g Getter) Bool(key string, def bool) (bool, error) {
+	v, ok := g(key)
+	if !ok || v == "" {
+		return def, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("env %s: %w", key, err)
+	}
+	return b, nil
+}
+
+// List splits a comma-separated value, trimming spaces and dropping empty
+// entries, or returns def when unset.
+func (g Getter) List(key string, def []string) []string {
+	v, ok := g(key)
+	if !ok || v == "" {
+		return def
+	}
+	var out []string
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // Float parses a decimal number or returns def when unset.

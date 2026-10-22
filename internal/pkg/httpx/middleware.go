@@ -148,22 +148,26 @@ type HandlerConfig struct {
 	Logger         *slog.Logger
 	TracerProvider trace.TracerProvider
 	MeterProvider  metric.MeterProvider
+	// Middleware runs after Recover, just before routing (the gateway's
+	// CORS, auth and rate limiting), so it is traced, logged and protected
+	// from panics like the handlers.
+	Middleware []Middleware
 }
 
 // NewHandler wraps mux in the standard middleware stack, outermost first:
 //
-//	Instrument -> RequestID -> AccessLog -> Recover -> RouteTagger -> mux
+//	Instrument -> RequestID -> AccessLog -> Recover -> [Middleware...] -> RouteTagger -> mux
 //
 // Instrument is outermost so everything below runs inside the server span
 // (log lines get trace IDs); Recover sits inside AccessLog so a recovered
 // panic is still logged as a 500.
 func NewHandler(mux *http.ServeMux, cfg HandlerConfig) http.Handler {
-	return Chain(RouteTagger(mux),
+	return Chain(RouteTagger(mux), append([]Middleware{
 		Instrument(cfg.Service, cfg.TracerProvider, cfg.MeterProvider),
 		RequestID(),
 		AccessLog(cfg.Logger),
 		Recover(cfg.Logger),
-	)
+	}, cfg.Middleware...)...)
 }
 
 type statusRecorder struct {

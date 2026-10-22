@@ -1,0 +1,85 @@
+# gqlgen: generates the GraphQL executor from schema.graphqls.
+# Regenerate with `make graphql` after editing the schema.
+schema:
+  - schema.graphqls
+
+exec:
+  filename: generated.go
+  package: graphql
+
+model:
+  filename: models_gen.go
+  package: graphql
+
+resolver:
+  layout: follow-schema
+  dir: .
+  package: graphql
+  filename_template: "{name}.resolvers.go"
+
+# Bind GraphQL types straight to the core's read model, so resolvers return
+# domain values and only the inputs get generated structs. Fields missing
+# from a Go type (Order.payment, OrderItem.product) become resolvers.
+models:
+  ID:
+    model: github.com/99designs/gqlgen/graphql.ID
+  Int:
+    model:
+      - github.com/99designs/gqlgen/graphql.Int
+      - github.com/99designs/gqlgen/graphql.Int64
+  Product:
+    model: github.com/drew/microservice/internal/gateway/core/domain.Product
+  Customer:
+    model: github.com/drew/microservice/internal/gateway/core/domain.Customer
+  Address:
+    model: github.com/drew/microservice/internal/gateway/core/domain.Address
+  Cart:
+    model: github.com/drew/microservice/internal/gateway/core/domain.Cart
+  CartItem:
+    model: github.com/drew/microservice/internal/gateway/core/domain.CartItem
+    fields:
+      product: { resolver: true }
+  Order:
+    model: github.com/drew/microservice/internal/gateway/core/domain.Order
+    fields:
+      payment: { resolver: true }
+      shipment: { resolver: true }
+      notifications: { resolver: true }
+  OrderItem:
+    model: github.com/drew/microservice/internal/gateway/core/domain.OrderItem
+    fields:
+      product: { resolver: true }
+  Payment:
+    model: github.com/drew/microservice/internal/gateway/core/domain.Payment
+  Shipment:
+    model: github.com/drew/microservice/internal/gateway/core/domain.Shipment
+  Notification:
+    model: github.com/drew/microservice/internal/gateway/core/domain.Notification
+  Coupon:
+    model: github.com/drew/microservice/internal/gateway/core/domain.Coupon
+  OrderStatus:
+    model: github.com/drew/microservice/internal/gateway/core/domain.OrderStatus
+    enum_values:
+      PENDING: { value: github.com/drew/microservice/internal/gateway/core/domain.OrderPending }
+      AWAITING_PAYMENT: { value: github.com/drew/microservice/internal/gateway/core/domain.OrderAwaitingPayment }
+      CONFIRMED: { value: github.com/drew/microservice/internal/gateway/core/domain.OrderConfirmed }
+      SHIPPED: { value: github.com/drew/microservice/internal/gateway/core/domain.OrderShipped }
+      DELIVERED: { value: github.com/drew/microservice/internal/gateway/core/domain.OrderDelivered }
+      CANCELLED: { value: github.com/drew/microservice/internal/gateway/core/domain.OrderCancelled }
+      FAILED: { value: github.com/drew/microservice/internal/gateway/core/domain.OrderFailed }
+  PaymentStatus:
+    model: github.com/drew/microservice/internal/gateway/core/domain.PaymentStatus
+    enum_values:
+      AWAITING_STOCK: { value: github.com/drew/microservice/internal/gateway/core/domain.PaymentAwaitingStock }
+      CHARGED: { value: github.com/drew/microservice/internal/gateway/core/domain.PaymentCharged }
+      DECLINED: { value: github.com/drew/microservice/internal/gateway/core/domain.PaymentDeclined }
+      REFUNDED: { value: github.com/drew/microservice/internal/gateway/core/domain.PaymentRefunded }
+      CANCELLED: { value: github.com/drew/microservice/internal/gateway/core/domain.PaymentCancelled }
+  ShipmentStatus:
+    model: github.com/drew/microservice/internal/gateway/core/domain.ShipmentStatus
+    enum_values:
+      AWAITING_PAYMENT: { value: github.com/drew/microservice/internal/gateway/core/domain.ShipmentAwaitingPayment }
+      PACKING: { value: github.com/drew/microservice/internal/gateway/core/domain.ShipmentPacking }
+      SHIPPED: { value: github.com/drew/microservice/internal/gateway/core/domain.ShipmentShipped }
+      DELIVERED: { value: github.com/drew/microservice/internal/gateway/core/domain.ShipmentDelivered }
+      CANCELLED: { value: github.com/drew/microservice/internal/gateway/core/domain.ShipmentCancelled }
