@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package inventory.v1;
+
+option go_package = "github.com/drew/microservice/pkg/pb/inventory/v1;inventoryv1";
+
+// InventoryService owns products and their stock levels. Other services read
+// the catalogue over gRPC. Stock is not changed here: it moves only through
+// per-order reservations driven by saga events (orders.placed,
+// orders.cancelled, payments.failed).
+service InventoryService {
+  rpc GetProduct(GetProductRequest) returns (GetProductResponse);
+  // GetProducts fetches several products in one round trip. It fails with
+  // NOT_FOUND if any ID is unknown.
+  rpc GetProducts(GetProductsRequest) returns (GetProductsResponse);
+  rpc ListProducts(ListProductsRequest) returns (ListProductsResponse);
+}
+
+message Product {
+  string id = 1;
+  string name = 2;
+  int64 price_cents = 3;
+  int32 stock = 4;
+}
+
+message GetProductRequest {
+  string id = 1;
+}
+
+message GetProductResponse {
+  Product product = 1;
+}
+
+message GetProductsRequest {
+  repeated string ids = 1;
+}
+
+message GetProductsResponse {
+  repeated Product products = 1;
+}
+
+message ListProductsRequest {}
+
+message ListProductsResponse {
+  repeated Product products = 1;
+}

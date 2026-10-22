@@ -1,0 +1,21 @@
+package postgres
+
+import (
+	"context"
+	"testing"
+
+	"github.com/drew/microservice/internal/customer/adapter/repository/repotest"
+	"github.com/drew/microservice/internal/customer/core/port"
+	pg "github.com/drew/microservice/internal/pkg/postgres"
+	"github.com/drew/microservice/internal/pkg/postgres/pgtest"
+)
+
+func TestRepository(t *testing.T) {
+	repotest.Run(t, func(t *testing.T) port.CustomerRepository {
+		db := pgtest.DB(t)
+		if err := pg.Migrate(context.Background(), db, Migrations); err != nil {
+			t.Fatal(err)
+		}
+		return New(db)
+	})
+}

@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package customer.v1;
+
+option go_package = "github.com/drew/microservice/pkg/pb/customer/v1;customerv1";
+
+// CustomerService owns customer profiles. Other services look customers up
+// over gRPC: order for the shipping address, notification for name and email.
+service CustomerService {
+  // GetCustomer fails with NOT_FOUND if the customer has no profile yet.
+  rpc GetCustomer(GetCustomerRequest) returns (GetCustomerResponse);
+}
+
+message Address {
+  string name = 1;
+  string line1 = 2;
+  string line2 = 3;
+  string city = 4;
+  string postal_code = 5;
+  string country = 6; // ISO 3166-1 alpha-2
+}
+
+message Customer {
+  string id = 1;
+  string name = 2;
+  string email = 3;
+  // Unset when the customer hasn't added one yet.
+  Address shipping_address = 4;
+}
+
+message GetCustomerRequest {
+  string id = 1;
+}
+
+message GetCustomerResponse {
+  Customer customer = 1;
+}

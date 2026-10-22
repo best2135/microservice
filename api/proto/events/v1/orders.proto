@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+package events.v1;
+
+import "events/v1/common.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/drew/microservice/pkg/pb/events/v1;eventsv1";
+
+// Stream ORDERS, published by the order service.
+
+// orders.placed starts the saga. It carries everything the participants
+// need (amount for payment, address for shipping), so none of them has to
+// call back into order.
+message OrderPlaced {
+  string event_id = 1;
+  string order_id = 2;
+  string customer_id = 3;
+  repeated OrderLine lines = 4;
+  int64 subtotal_cents = 5;
+  int64 discount_cents = 6;
+  int64 total_cents = 7;
+  string coupon_code = 8;
+  Address shipping_address = 9;
+  google.protobuf.Timestamp occurred_at = 10;
+}
+
+// orders.confirmed: stock reserved and payment taken.
+message OrderConfirmed {
+  string event_id = 1;
+  string order_id = 2;
+  string customer_id = 3;
+  int64 total_cents = 4;
+  google.protobuf.Timestamp occurred_at = 5;
+}
+
+// orders.failed: the saga could not complete. reason is "out_of_stock",
+// "unknown_product" or "payment_declined".
+message OrderFailed {
+  string event_id = 1;
+  string order_id = 2;
+  string customer_id = 3;
+  string reason = 4;
+  google.protobuf.Timestamp occurred_at = 5;
+}
+
+// orders.cancelled: the customer (or an admin) cancelled. Participants undo
+// whatever they did for this order: release stock, refund, stop shipment.
+message OrderCancelled {
+  string event_id = 1;
+  string order_id = 2;
+  string customer_id = 3;
+  repeated OrderLine lines = 4;
+  string previous_status = 5;
+  google.protobuf.Timestamp occurred_at = 6;
+}

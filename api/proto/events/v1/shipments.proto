@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package events.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/drew/microservice/pkg/pb/events/v1;eventsv1";
+
+// Stream SHIPMENTS, published by the shipping service.
+
+// shipments.shipped: the parcel left the warehouse.
+message ShipmentShipped {
+  string event_id = 1;
+  string order_id = 2;
+  string customer_id = 3;
+  string carrier = 4;
+  string tracking_number = 5;
+  google.protobuf.Timestamp occurred_at = 6;
+}
+
+// shipments.delivered: the parcel reached the customer.
+message ShipmentDelivered {
+  string event_id = 1;
+  string order_id = 2;
+  string customer_id = 3;
+  google.protobuf.Timestamp occurred_at = 4;
+}

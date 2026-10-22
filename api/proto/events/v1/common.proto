@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package events.v1;
+
+option go_package = "github.com/drew/microservice/pkg/pb/events/v1;eventsv1";
+
+// Event conventions, for every stream:
+//
+//   * The producer owns its stream (ORDERS, INVENTORY, PAYMENTS, SHIPMENTS,
+//     CARTS) and is the only one allowed to publish to it.
+//   * Headers: Nats-Msg-Id = event_id (JetStream de-duplication) and
+//     traceparent (consumers join the producer's trace).
+//   * Delivery is at-least-once and, across streams, unordered. Consumers
+//     must be idempotent and tolerate events arriving "early".
+//   * event_id is stable for a given fact, e.g. "order.placed:<order id>".
+
+message OrderLine {
+  string product_id = 1;
+  string name = 2;
+  int32 quantity = 3;
+  int64 unit_price_cents = 4;
+}
+
+message Address {
+  string name = 1;
+  string line1 = 2;
+  string line2 = 3;
+  string city = 4;
+  string postal_code = 5;
+  string country = 6; // ISO 3166-1 alpha-2
+}

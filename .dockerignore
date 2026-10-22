@@ -1,0 +1,7 @@
+.git
+bin/
+coverage.*
+deployments/
+docs/
+test/http/
+*.md

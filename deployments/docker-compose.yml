@@ -1,0 +1,248 @@
+# Local stack: three services, their databases, a message broker and a
+# complete observability backend.
+#
+#   make keys && make up          (or: docker compose -f deployments/docker-compose.yml up --build)
+#
+#   order API          http://localhost:8080   (override host port with ORDER_PORT)
+#   inventory API      http://localhost:8081   (gRPC on localhost:9091)
+#   notification API   http://localhost:8082
+#   customer API       http://localhost:8083   (gRPC on localhost:9093)
+#   cart API           http://localhost:8084
+#   payment API        http://localhost:8085
+#   shipping API       http://localhost:8086
+#   NATS               localhost:4223          (monitoring http://localhost:8222)
+#   Postgres           localhost:5432          (postgres / postgres)
+#   Grafana            http://localhost:3000   (admin / admin)
+#
+# grafana/otel-lgtm bundles an OpenTelemetry Collector (OTLP on 4317/4318)
+# with Loki (logs), Grafana, Tempo (traces) and Prometheus/Mimir (metrics).
+# Services push all three signals over OTLP; nothing scrapes them.
+#
+# Every password here is for local development only.
+
+name: microservice
+
+x-service: &service
+  restart: unless-stopped
+  volumes:
+    # Only the PUBLIC key: services verify tokens, they can't mint them.
+    - ./secrets/auth_public.pem:/etc/auth/public.pem:ro
+
+x-common-env: &common-env
+  ENVIRONMENT: docker
+  LOG_LEVEL: info
+  OTEL_EXPORTER_OTLP_ENDPOINT: lgtm:4317
+  AUTH_PUBLIC_KEY_FILE: /etc/auth/public.pem
+  NATS_URL: nats://nats:4222
+
+services:
+  inventory:
+    <<: *service
+    build:
+      context: ..
+      dockerfile: build/package/Dockerfile
+      args: { SERVICE: inventory }
+    environment:
+      <<: *common-env
+      SERVICE_NAME: inventory
+      HTTP_ADDR: ":8081"
+      GRPC_ADDR: ":9091"
+      DATABASE_URL: postgres://inventory_svc:inventory@postgres:5432/inventory?sslmode=disable
+      NATS_USER: inventory
+      NATS_PASSWORD: inventory-dev
+    ports:
+      - "8081:8081"
+      - "9091:9091"
+    depends_on:
+      lgtm: { condition: service_started }
+      nats: { condition: service_started }
+      postgres: { condition: service_healthy }
+
+  order:
+    <<: *service
+    build:
+      context: ..
+      dockerfile: build/package/Dockerfile
+      args: { SERVICE: order }
+    environment:
+      <<: *common-env
+      SERVICE_NAME: order
+      HTTP_ADDR: ":8080"
+      GRPC_ADDR: ":9090" # internal: cart's checkout
+      INVENTORY_GRPC_ADDR: inventory:9091
+      INVENTORY_TIMEOUT: 2s
+      CUSTOMER_GRPC_ADDR: customer:9093
+      CUSTOMER_TIMEOUT: 2s
+      DATABASE_URL: postgres://order_svc:order@postgres:5432/orders?sslmode=disable
+      NATS_USER: order
+      NATS_PASSWORD: order-dev
+    ports:
+      - "${ORDER_PORT:-8080}:8080" # ORDER_PORT=8090 docker compose ... if 8080 is taken
+      - "9090:9090" # gRPC, for grpcurl (test/http/grpc.sh)
+    depends_on:
+      lgtm: { condition: service_started }
+      nats: { condition: service_started }
+      postgres: { condition: service_healthy }
+      inventory: { condition: service_started }
+      customer: { condition: service_started }
+
+  customer:
+    <<: *service
+    build:
+      context: ..
+      dockerfile: build/package/Dockerfile
+      args: { SERVICE: customer }
+    environment:
+      <<: *common-env
+      SERVICE_NAME: customer
+      HTTP_ADDR: ":8083"
+      GRPC_ADDR: ":9093"
+      DATABASE_URL: postgres://customer_svc:customer@postgres:5432/customers?sslmode=disable
+    ports:
+      - "8083:8083"
+      - "9093:9093"
+    depends_on:
+      lgtm: { condition: service_started }
+      postgres: { condition: service_healthy }
+
+  notification:
+    <<: *service
+    build:
+      context: ..
+      dockerfile: build/package/Dockerfile
+      args: { SERVICE: notification }
+    environment:
+      <<: *common-env
+      SERVICE_NAME: notification
+      HTTP_ADDR: ":8082"
+      CUSTOMER_GRPC_ADDR: customer:9093
+      DATABASE_URL: postgres://notification_svc:notification@postgres:5432/notifications?sslmode=disable
+      NATS_USER: notification
+      NATS_PASSWORD: notification-dev
+    ports:
+      - "8082:8082"
+    depends_on:
+      lgtm: { condition: service_started }
+      nats: { condition: service_started }
+      postgres: { condition: service_healthy }
+
+  cart:
+    <<: *service
+    build:
+      context: ..
+      dockerfile: build/package/Dockerfile
+      args: { SERVICE: cart }
+    environment:
+      <<: *common-env
+      SERVICE_NAME: cart
+      HTTP_ADDR: ":8084"
+      DATABASE_URL: postgres://cart_svc:cart@postgres:5432/carts?sslmode=disable
+      NATS_USER: cart
+      NATS_PASSWORD: cart-dev
+      INVENTORY_GRPC_ADDR: inventory:9091
+      ORDER_GRPC_ADDR: order:9090
+      ORDERS_PUBLIC_URL: http://localhost:${ORDER_PORT:-8080}
+      CART_TTL: 24h
+      CART_EXPIRY_INTERVAL: 1m
+    ports:
+      - "8084:8084"
+    depends_on:
+      lgtm: { condition: service_started }
+      nats: { condition: service_started }
+      postgres: { condition: service_healthy }
+      order: { condition: service_started }
+
+  payment:
+    <<: *service
+    build:
+      context: ..
+      dockerfile: build/package/Dockerfile
+      args: { SERVICE: payment }
+    environment:
+      <<: *common-env
+      SERVICE_NAME: payment
+      HTTP_ADDR: ":8085"
+      DATABASE_URL: postgres://payment_svc:payment@postgres:5432/payments?sslmode=disable
+      NATS_USER: payment
+      NATS_PASSWORD: payment-dev
+      # The fake card processor: declines above $1000, and 10% of calls fail
+      # transiently so retries show up on the dashboard.
+      FAKE_PAYMENT_DECLINE_OVER_CENTS: "100000"
+      FAKE_PAYMENT_FAILURE_RATE: "0.1"
+      FAKE_PAYMENT_LATENCY: 80ms
+    ports:
+      - "8085:8085"
+    depends_on:
+      lgtm: { condition: service_started }
+      nats: { condition: service_started }
+      postgres: { condition: service_healthy }
+
+  shipping:
+    <<: *service
+    build:
+      context: ..
+      dockerfile: build/package/Dockerfile
+      args: { SERVICE: shipping }
+    environment:
+      <<: *common-env
+      SERVICE_NAME: shipping
+      HTTP_ADDR: ":8086"
+      DATABASE_URL: postgres://shipping_svc:shipping@postgres:5432/shipments?sslmode=disable
+      NATS_USER: shipping
+      NATS_PASSWORD: shipping-dev
+      SHIPPING_STEP_DELAY: 3s # packing → shipped → delivered, each step
+    ports:
+      - "8086:8086"
+    depends_on:
+      lgtm: { condition: service_started }
+      nats: { condition: service_started }
+      postgres: { condition: service_healthy }
+
+  # Message broker. JetStream keeps the ORDERS stream on the natsdata volume,
+  # so events survive a broker restart. Users and permissions: nats/nats.conf.
+  nats:
+    image: nats:2.15.1
+    restart: unless-stopped
+    command: ["-c", "/etc/nats/nats.conf"]
+    ports:
+      - "4223:4222" # 4223 on the host: 4222 is often taken by another NATS
+      - "8222:8222" # monitoring: /varz, /jsz, /connz
+    volumes:
+      - ./nats/nats.conf:/etc/nats/nats.conf:ro
+      - natsdata:/data
+
+  # One server, one database per service (see postgres/init.sql).
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  lgtm:
+    image: grafana/otel-lgtm:0.36.0
+    ports:
+      - "3000:3000" # Grafana
+      - "4317:4317" # OTLP gRPC (handy for running services on the host)
+      - "4318:4318" # OTLP HTTP
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      # Set LGTM_DEBUG=true to see the collector/Loki logs when telemetry goes missing.
+      ENABLE_LOGS_OTELCOL: ${LGTM_DEBUG:-false}
+      ENABLE_LOGS_LOKI: ${LGTM_DEBUG:-false}
+    volumes:
+      - ./grafana/dashboards:/otel-lgtm/dashboards:ro
+      - ./grafana/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/microservice.yaml:ro
+
+volumes:
+  pgdata:
+  natsdata:

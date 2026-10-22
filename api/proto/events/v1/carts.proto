@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package events.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/drew/microservice/pkg/pb/events/v1;eventsv1";
+
+// Stream CARTS, published by the cart service.
+
+// carts.expired: a cart sat untouched past its TTL and was discarded.
+message CartExpired {
+  string event_id = 1;
+  string customer_id = 2;
+  int32 item_count = 3;
+  google.protobuf.Timestamp occurred_at = 4;
+}

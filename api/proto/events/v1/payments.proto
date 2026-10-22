@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package events.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/drew/microservice/pkg/pb/events/v1;eventsv1";
+
+// Stream PAYMENTS, published by the payment service.
+
+// payments.succeeded: the order total was charged.
+message PaymentSucceeded {
+  string event_id = 1;
+  string order_id = 2;
+  string customer_id = 3;
+  int64 amount_cents = 4;
+  string payment_id = 5; // the provider's reference
+  google.protobuf.Timestamp occurred_at = 6;
+}
+
+// payments.failed: the charge was declined. reason is the provider's.
+message PaymentFailed {
+  string event_id = 1;
+  string order_id = 2;
+  string customer_id = 3;
+  string reason = 4;
+  google.protobuf.Timestamp occurred_at = 5;
+}
+
+// payments.refunded: a captured payment was returned after a cancellation.
+message PaymentRefunded {
+  string event_id = 1;
+  string order_id = 2;
+  string customer_id = 3;
+  int64 amount_cents = 4;
+  google.protobuf.Timestamp occurred_at = 5;
+}

@@ -1,0 +1,6 @@
+bin/
+coverage.out
+coverage.html
+.playwright-mcp/
+deployments/secrets/
+/order

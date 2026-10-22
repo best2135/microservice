@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package events.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/drew/microservice/pkg/pb/events/v1;eventsv1";
+
+// Stream INVENTORY, published by the inventory service.
+
+// inventory.stock_reserved: every line of the order is reserved.
+message StockReserved {
+  string event_id = 1;
+  string order_id = 2;
+  google.protobuf.Timestamp occurred_at = 3;
+}
+
+// inventory.stock_rejected: nothing was reserved. reason is "out_of_stock"
+// or "unknown_product"; product_id names the first offending line.
+message StockRejected {
+  string event_id = 1;
+  string order_id = 2;
+  string reason = 3;
+  string product_id = 4;
+  google.protobuf.Timestamp occurred_at = 5;
+}
+
+// inventory.low_stock: a product fell below its threshold (once per crossing).
+message LowStock {
+  string event_id = 1;
+  string product_id = 2;
+  string name = 3;
+  int32 stock = 4;
+  int32 threshold = 5;
+  google.protobuf.Timestamp occurred_at = 6;
+}

@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package order.v1;
+
+option go_package = "github.com/drew/microservice/pkg/pb/order/v1;orderv1";
+
+// OrderService is order's internal API. Callers act on behalf of an end user
+// and must forward that user's JWT in the "authorization" metadata (token
+// relay); the order belongs to the token's subject.
+service OrderService {
+  // PlaceOrder starts the saga and returns at once with the order PENDING.
+  // Errors: INVALID_ARGUMENT (bad lines), NOT_FOUND (unknown product),
+  // FAILED_PRECONDITION (no shipping address, unusable coupon),
+  // RESOURCE_EXHAUSTED (coupon used up), UNAVAILABLE (a dependency is down).
+  rpc PlaceOrder(PlaceOrderRequest) returns (PlaceOrderResponse);
+}
+
+message Line {
+  string product_id = 1;
+  int32 quantity = 2;
+}
+
+message PlaceOrderRequest {
+  repeated Line lines = 1;
+  string coupon_code = 2;
+  // Same key, same order: retries never place a second one.
+  string idempotency_key = 3;
+}
+
+message PlaceOrderResponse {
+  string order_id = 1;
+  string status = 2;
+  int64 total_cents = 3;
+}

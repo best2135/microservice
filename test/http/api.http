@@ -1,0 +1,172 @@
+### Manual API tests. Works with the VS Code "REST Client" extension and
+### JetBrains HTTP Client. Run top to bottom for a whole shopping trip.
+###
+### Tokens: paste the output of
+###   make token SUB=alice              -> @alice
+###   make token SUB=bob                -> @bob
+###   make token SUB=ops ROLES=admin    -> @admin
+### (they expire after an hour; TTL=24h make token ... for longer).
+
+@order = http://localhost:8080
+@inventory = http://localhost:8081
+@notification = http://localhost:8082
+@customer = http://localhost:8083
+@cart = http://localhost:8084
+@payment = http://localhost:8085
+@shipping = http://localhost:8086
+@alice = paste-a-token-here
+@bob = paste-a-token-here
+@admin = paste-a-token-here
+
+### ================================================================ 1. profile
+### Orders ship to the profile's address: no address, no order (422).
+
+PUT {{customer}}/v1/customers/me
+Authorization: Bearer {{alice}}
+Content-Type: application/json
+
+{
+  "name": "Alice",
+  "email": "alice@example.com",
+  "shipping_address": {
+    "name": "Alice Liddell", "line1": "1 Rabbit Hole", "city": "Oxford",
+    "postal_code": "OX1 1AA", "country": "GB"
+  }
+}
+
+###
+GET {{customer}}/v1/customers/me
+Authorization: Bearer {{alice}}
+
+### ================================================================ 2. catalogue
+
+### List products (public, no token)
+GET {{inventory}}/v1/products
+
+### Create a product (admin only; 403 for alice). low_stock_threshold: alert below it.
+POST {{inventory}}/v1/products
+Authorization: Bearer {{admin}}
+Content-Type: application/json
+
+{ "name": "USB-C Dock", "price_cents": 8999, "stock": 10, "low_stock_threshold": 3 }
+
+### Create a coupon (admin only)
+POST {{order}}/v1/coupons
+Authorization: Bearer {{admin}}
+Content-Type: application/json
+
+{ "code": "SAVE10", "percent_off": 10, "expires_at": "2099-01-01T00:00:00Z", "max_redemptions": 100 }
+
+### ================================================================ 3. cart
+
+PUT {{cart}}/v1/cart/items/prod-keyboard
+Authorization: Bearer {{alice}}
+Content-Type: application/json
+
+{ "quantity": 1 }
+
+###
+PUT {{cart}}/v1/cart/items/prod-mouse
+Authorization: Bearer {{alice}}
+Content-Type: application/json
+
+{ "quantity": 2 }
+
+###
+PUT {{cart}}/v1/cart/coupon
+Authorization: Bearer {{alice}}
+Content-Type: application/json
+
+{ "code": "save10" }
+
+### Current prices, subtotal and coupon
+GET {{cart}}/v1/cart
+Authorization: Bearer {{alice}}
+
+### Checkout: 202 + Location. Cart calls order's gRPC API with alice's own
+### token, then empties. The saga runs from here on.
+# @name checkout
+POST {{cart}}/v1/cart/checkout
+Authorization: Bearer {{alice}}
+
+### ================================================================ 4. follow the saga
+### PENDING → AWAITING_PAYMENT → CONFIRMED → SHIPPED → DELIVERED (a few seconds per step)
+
+GET {{order}}/v1/orders/{{checkout.response.body.order_id}}
+Authorization: Bearer {{alice}}
+
+###
+GET {{payment}}/v1/payments?order_id={{checkout.response.body.order_id}}
+Authorization: Bearer {{alice}}
+
+###
+GET {{shipping}}/v1/shipments?order_id={{checkout.response.body.order_id}}
+Authorization: Bearer {{alice}}
+
+### Bob can't see it: 404, as if it didn't exist
+GET {{order}}/v1/orders/{{checkout.response.body.order_id}}
+Authorization: Bearer {{bob}}
+
+### What the notification workers sent alice
+GET {{notification}}/v1/notifications
+Authorization: Bearer {{alice}}
+
+### ================================================================ 5. order directly, then cancel
+### POST /v1/orders works without a cart. Idempotency-Key makes it safe to retry.
+
+# @name direct
+POST {{order}}/v1/orders
+Authorization: Bearer {{alice}}
+Content-Type: application/json
+Idempotency-Key: my-retry-key-1
+
+{ "items": [{ "product_id": "prod-mouse", "quantity": 1 }] }
+
+### Cancel (works until it ships): inventory releases, payment refunds, shipping stops
+POST {{order}}/v1/orders/{{direct.response.body.id}}/cancel
+Authorization: Bearer {{alice}}
+
+### ================================================================ 6. failures
+
+### FAILED, out_of_stock (only 5 monitors)
+POST {{order}}/v1/orders
+Authorization: Bearer {{alice}}
+Content-Type: application/json
+
+{ "items": [{ "product_id": "prod-monitor", "quantity": 6 }] }
+
+### FAILED, payment_declined (the fake card processor declines over $1000)
+POST {{order}}/v1/orders
+Authorization: Bearer {{alice}}
+Content-Type: application/json
+
+{ "items": [{ "product_id": "prod-monitor", "quantity": 3 }] }
+
+### 422: unknown product (refused synchronously)
+POST {{order}}/v1/orders
+Authorization: Bearer {{alice}}
+Content-Type: application/json
+
+{ "items": [{ "product_id": "nope", "quantity": 1 }] }
+
+### 401: no token
+POST {{order}}/v1/orders
+Content-Type: application/json
+
+{ "items": [{ "product_id": "prod-mouse", "quantity": 1 }] }
+
+### ================================================================ 7. admin & ops
+
+### Low-stock alerts (admins only)
+GET {{notification}}/v1/notifications/admin
+Authorization: Bearer {{admin}}
+
+### Coupons and their redemptions
+GET {{order}}/v1/coupons
+Authorization: Bearer {{admin}}
+
+### Readiness (database, inventory, customer; NATS deliberately not checked)
+GET {{order}}/readyz
+
+### NATS JetStream state: streams, consumers, pending messages
+GET http://localhost:8222/jsz?consumers=true
