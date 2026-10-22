@@ -120,6 +120,28 @@ func (r *OrderRepository) FindByID(_ context.Context, id string) (domain.Order, 
 	return o, nil
 }
 
+func (r *OrderRepository) ListByCustomer(_ context.Context, customerID string, limit int) ([]domain.Order, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []domain.Order
+	for _, o := range r.orders {
+		if o.CustomerID == customerID {
+			o.Items = slices.Clone(o.Items)
+			out = append(out, o)
+		}
+	}
+	slices.SortFunc(out, func(a, b domain.Order) int {
+		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.ID, a.ID)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 func (r *OrderRepository) CreateCoupon(_ context.Context, c domain.Coupon) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

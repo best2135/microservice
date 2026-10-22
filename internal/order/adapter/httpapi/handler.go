@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/drew/microservice/internal/order/core/domain"
@@ -31,6 +32,7 @@ func New(svc port.OrderService, authn auth.Authenticator, logger *slog.Logger) *
 func (h *Handler) Register(mux *http.ServeMux) {
 	authed := auth.Require(h.authn)
 	mux.Handle("POST /v1/orders", authed(http.HandlerFunc(h.createOrder)))
+	mux.Handle("GET /v1/orders", authed(http.HandlerFunc(h.listOrders)))
 	mux.Handle("GET /v1/orders/{id}", authed(http.HandlerFunc(h.getOrder)))
 	mux.Handle("POST /v1/orders/{id}/cancel", authed(http.HandlerFunc(h.cancelOrder)))
 	// Coupons: the core checks the admin role, so the rule lives in one place.
@@ -127,6 +129,29 @@ func (h *Handler) getOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toResponse(o))
+}
+
+// listOrders returns the caller's orders, newest first: GET /v1/orders?limit=20.
+func (h *Handler) listOrders(w http.ResponseWriter, r *http.Request) {
+	limit := 0 // the core's maximum
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			httpx.WriteProblem(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = n
+	}
+	orders, err := h.svc.ListOrders(r.Context(), actor(r), limit)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	out := make([]orderResponse, len(orders))
+	for i, o := range orders {
+		out[i] = toResponse(o)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"orders": out})
 }
 
 func (h *Handler) cancelOrder(w http.ResponseWriter, r *http.Request) {

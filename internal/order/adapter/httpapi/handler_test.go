@@ -25,6 +25,7 @@ type stubService struct {
 	create func(port.CreateOrderInput) (domain.Order, error)
 	get    func(string) (domain.Order, error)
 	cancel func(string) (domain.Order, error)
+	list   func(limit int) ([]domain.Order, error)
 	actors *[]domain.Actor // records who called Get/Cancel
 }
 
@@ -38,6 +39,10 @@ func (s stubService) GetOrder(_ context.Context, a domain.Actor, id string) (dom
 func (s stubService) CancelOrder(_ context.Context, a domain.Actor, id string) (domain.Order, error) {
 	s.record(a)
 	return s.cancel(id)
+}
+func (s stubService) ListOrders(_ context.Context, a domain.Actor, limit int) ([]domain.Order, error) {
+	s.record(a)
+	return s.list(limit)
 }
 func (s stubService) HandleSagaEvent(context.Context, string, domain.SagaEvent) (domain.Order, domain.Outcome, error) {
 	panic("not called over HTTP")
@@ -200,6 +205,31 @@ func TestGetAndCancel_PassPathID(t *testing.T) {
 	}
 	if strings.Join(ids, ",") != "abc,xyz" {
 		t.Errorf("ids = %v", ids)
+	}
+}
+
+func TestListOrders(t *testing.T) {
+	var limits []int
+	var actors []domain.Actor
+	svc := stubService{actors: &actors, list: func(limit int) ([]domain.Order, error) {
+		limits = append(limits, limit)
+		return []domain.Order{sample}, nil
+	}}
+
+	rec := do(t, svc, http.MethodGet, "/v1/orders?limit=5", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"orders":[{"id":"o1"`) {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	if rec := do(t, svc, http.MethodGet, "/v1/orders", ""); rec.Code != http.StatusOK {
+		t.Fatalf("no limit: status = %d", rec.Code)
+	}
+	if fmt.Sprint(limits) != "[5 0]" || actors[0].ID != "c1" {
+		t.Errorf("limits = %v, actors = %v; want [5 0] for c1 (0 = the core's maximum)", limits, actors)
+	}
+	for _, bad := range []string{"0", "-1", "ten"} {
+		if rec := do(t, svc, http.MethodGet, "/v1/orders?limit="+bad, ""); rec.Code != http.StatusBadRequest {
+			t.Errorf("limit=%s: status = %d, want 400", bad, rec.Code)
+		}
 	}
 }
 

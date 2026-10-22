@@ -39,6 +39,9 @@ type OrderService interface {
 	// actor may not see.
 	GetOrder(ctx context.Context, actor domain.Actor, id string) (domain.Order, error)
 	CancelOrder(ctx context.Context, actor domain.Actor, id string) (domain.Order, error)
+	// ListOrders returns the actor's own orders, newest first, at most limit
+	// of them (a limit outside 1..MaxListLimit means MaxListLimit).
+	ListOrders(ctx context.Context, actor domain.Actor, limit int) ([]domain.Order, error)
 	// HandleSagaEvent applies another service's report about an order and
 	// returns the order as it now stands. It is idempotent: duplicates and
 	// late arrivals come back as domain.Stale.
@@ -62,7 +65,13 @@ type OrderRepository interface {
 	Update(ctx context.Context, o domain.Order, releaseCoupon bool, events ...domain.Event) error
 	// FindByID returns domain.ErrNotFound if the order does not exist.
 	FindByID(ctx context.Context, id string) (domain.Order, error)
+	// ListByCustomer returns up to limit of the customer's orders, newest
+	// first (ties broken by ID, descending).
+	ListByCustomer(ctx context.Context, customerID string, limit int) ([]domain.Order, error)
 }
+
+// MaxListLimit caps how many orders one ListOrders call returns.
+const MaxListLimit = 100
 
 // CouponRepository stores discount codes.
 type CouponRepository interface {

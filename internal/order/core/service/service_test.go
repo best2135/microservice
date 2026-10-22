@@ -349,6 +349,28 @@ func TestGetOrder(t *testing.T) {
 	}
 }
 
+func TestListOrders(t *testing.T) {
+	h := newHarness()
+	ctx := context.Background()
+	first := h.place(t)
+	h.clock.t = t0.Add(time.Minute)
+	second := h.place(t)
+
+	got, err := h.svc.ListOrders(ctx, owner, 0)
+	if err != nil || len(got) != 2 || got[0].ID != second.ID || got[1].ID != first.ID {
+		t.Fatalf("ListOrders = %v, %v; want newest first", got, err)
+	}
+	if got, err := h.svc.ListOrders(ctx, owner, 1); err != nil || len(got) != 1 || got[0].ID != second.ID {
+		t.Fatalf("limit 1 = %v, %v", got, err)
+	}
+	if got, err := h.svc.ListOrders(ctx, stranger, 10); err != nil || len(got) != 0 {
+		t.Fatalf("stranger sees %v, %v", got, err)
+	}
+	if _, err := h.svc.ListOrders(ctx, domain.Actor{}, 10); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Errorf("anonymous err = %v", err)
+	}
+}
+
 func TestCancelOrder(t *testing.T) {
 	ctx := context.Background()
 

@@ -36,6 +36,9 @@ func (s stubService) GetOrder(context.Context, domain.Actor, string) (domain.Ord
 func (s stubService) CancelOrder(context.Context, domain.Actor, string) (domain.Order, error) {
 	return s.order, s.err
 }
+func (s stubService) ListOrders(context.Context, domain.Actor, int) ([]domain.Order, error) {
+	return []domain.Order{s.order}, s.err
+}
 func (s stubService) HandleSagaEvent(context.Context, string, domain.SagaEvent) (domain.Order, domain.Outcome, error) {
 	return s.order, s.outcome, s.err
 }

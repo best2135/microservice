@@ -119,6 +119,18 @@ func (s *Service) GetOrder(ctx context.Context, actor domain.Actor, id string) (
 	return o, err
 }
 
+func (s *Service) ListOrders(ctx context.Context, actor domain.Actor, limit int) ([]domain.Order, error) {
+	ctx, span := s.tracer.Start(ctx, "OrderService.ListOrders")
+	defer span.End()
+
+	orders, err := s.next.ListOrders(ctx, actor, limit)
+	if err != nil {
+		recordError(span, err, Reason(err))
+	}
+	span.SetAttributes(attribute.Int("order.count", len(orders)))
+	return orders, err
+}
+
 func (s *Service) CancelOrder(ctx context.Context, actor domain.Actor, id string) (domain.Order, error) {
 	ctx, span := s.tracer.Start(ctx, "OrderService.CancelOrder", trace.WithAttributes(attribute.String("order.id", id)))
 	defer span.End()

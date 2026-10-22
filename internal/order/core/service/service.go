@@ -130,6 +130,18 @@ func (s *Service) GetOrder(ctx context.Context, actor domain.Actor, id string) (
 	return o, nil
 }
 
+// ListOrders returns the actor's own orders. Admins too see only their own
+// here: browsing everyone's orders would be a separate, audited use case.
+func (s *Service) ListOrders(ctx context.Context, actor domain.Actor, limit int) ([]domain.Order, error) {
+	if actor.ID == "" {
+		return nil, fmt.Errorf("%w: no customer", domain.ErrInvalidArgument)
+	}
+	if limit < 1 || limit > port.MaxListLimit {
+		limit = port.MaxListLimit
+	}
+	return s.repo.ListByCustomer(ctx, actor.ID, limit)
+}
+
 // CancelOrder marks the order cancelled and records an OrderCancelled event
 // carrying the status it left. Each participant undoes its own part when it
 // sees the event: inventory releases stock, payment refunds, shipping stops

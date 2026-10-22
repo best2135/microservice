@@ -137,6 +137,44 @@ func Run(t *testing.T, newRepo func(t *testing.T) Repo) {
 		}
 	})
 
+	t.Run("list by customer: own orders, newest first, limited", func(t *testing.T) {
+		repo := newRepo(t)
+		for i, id := range []string{"o1", "o2", "o3", "o4"} {
+			o := sampleOrder(id)
+			o.CreatedAt = created.Add(time.Duration(i) * time.Minute)
+			if id == "o4" {
+				o.CreatedAt = created.Add(2 * time.Minute) // ties with o3: ID breaks it
+			}
+			if err := repo.Create(ctx, o); err != nil {
+				t.Fatal(err)
+			}
+		}
+		bob := sampleOrder("o5")
+		bob.CustomerID = "bob"
+		if err := repo.Create(ctx, bob); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := repo.ListByCustomer(ctx, "alice", 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, o := range got {
+			ids = append(ids, o.ID)
+		}
+		if fmt.Sprint(ids) != "[o4 o3 o2]" {
+			t.Fatalf("ids = %v, want [o4 o3 o2]", ids)
+		}
+		want := sampleOrder("o2")
+		want.CreatedAt = created.Add(time.Minute)
+		assertEqual(t, got[2], want) // whole order, items included
+
+		if got, err := repo.ListByCustomer(ctx, "nobody", 10); err != nil || len(got) != 0 {
+			t.Fatalf("nobody: %v, %v", got, err)
+		}
+	})
+
 	t.Run("not found", func(t *testing.T) {
 		if _, err := newRepo(t).FindByID(ctx, "missing"); !errors.Is(err, domain.ErrNotFound) {
 			t.Fatalf("err = %v, want ErrNotFound", err)
