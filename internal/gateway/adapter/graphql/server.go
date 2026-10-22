@@ -153,9 +153,12 @@ func (o observer) InterceptResponse(ctx context.Context, next graphql.ResponseHa
 		return next(ctx)
 	}
 	oc := graphql.GetOperationContext(ctx)
-	kind, name := "unknown", oc.OperationName
+	kind, name := "unknown", oc.OperationName // the request's operationName, if sent
 	if oc.Operation != nil {
 		kind = string(oc.Operation.Operation)
+		if name == "" {
+			name = oc.Operation.Name // as written: mutation Checkout { ... }
+		}
 	}
 	if name == "" {
 		name = "anonymous"

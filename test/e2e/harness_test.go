@@ -1,7 +1,7 @@
-// Package e2e runs all three services in-process, wired exactly as in
-// production: real TCP gRPC between order and inventory, a real NATS
-// JetStream server (embedded) between all three, real signed tokens, and
-// real HTTP in front. Tests named *_Postgres also use real databases; they
+// Package e2e runs every service and the gateway in-process, wired exactly
+// as in production: real TCP gRPC between services, a real NATS JetStream
+// server (embedded) between them, real signed tokens, and real HTTP in
+// front. Tests named *_Postgres also use real databases; they
 // run when TEST_DATABASE_URL is set (make test-integration).
 package e2e
 
@@ -28,6 +28,10 @@ import (
 
 	cartapp "github.com/drew/microservice/internal/cart/app"
 	customerapp "github.com/drew/microservice/internal/customer/app"
+	"github.com/drew/microservice/internal/gateway/adapter/shopclient"
+	gatewayapp "github.com/drew/microservice/internal/gateway/app"
+	gatewayconfig "github.com/drew/microservice/internal/gateway/config"
+	gatewayservice "github.com/drew/microservice/internal/gateway/core/service"
 	inventoryapp "github.com/drew/microservice/internal/inventory/app"
 	"github.com/drew/microservice/internal/inventory/core/domain"
 	notificationapp "github.com/drew/microservice/internal/notification/app"
@@ -35,6 +39,7 @@ import (
 	"github.com/drew/microservice/internal/payment/adapter/provider"
 	paymentapp "github.com/drew/microservice/internal/payment/app"
 	"github.com/drew/microservice/internal/pkg/auth/authtest"
+	envvars "github.com/drew/microservice/internal/pkg/env"
 	"github.com/drew/microservice/internal/pkg/grpcx"
 	"github.com/drew/microservice/internal/pkg/lifecycle"
 	"github.com/drew/microservice/internal/pkg/natsx"
@@ -47,6 +52,7 @@ import (
 
 type env struct {
 	orderURL, inventoryURL, notificationURL, customerURL, paymentURL, shippingURL, cartURL string
+	gatewayURL                                                                             string
 	cards                                                                                  *provider.Fake
 	spans                                                                                  *tracetest.SpanRecorder
 	keys                                                                                   *authtest.Keys
@@ -66,6 +72,9 @@ type setup struct {
 	shippingStep time.Duration
 	nats         *natstest.Server
 	keys         *authtest.Keys
+	// gatewayRate limits requests per second per caller at the gateway
+	// (default: unlimited, so polling tests aren't throttled).
+	gatewayRate float64
 }
 
 // postgresSetup gives each service its own fresh schema.
@@ -240,8 +249,36 @@ func startWith(t *testing.T, s setup) *env {
 	t.Cleanup(notifHTTP.Close)
 	runWorkers(t, notif.Workers)
 
+	// Gateway: the public entry point over all of the above, with its own
+	// NATS connection for live subscriptions.
+	gwCfg, err := gatewayconfig.Load(envvars.Map(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gwCfg.Upstreams = shopclient.URLs{
+		Order: orderHTTP.URL, Inventory: invHTTP.URL, Cart: cartHTTP.URL, Customer: custHTTP.URL,
+		Payment: payHTTP.URL, Shipping: shipHTTP.URL, Notification: notifHTTP.URL,
+	}
+	gwCfg.RateLimit, gwCfg.RateBurst = s.gatewayRate, 2
+	gwCfg.Watch = gatewayservice.WatchConfig{Settle: 50 * time.Millisecond, Resync: time.Second, MaxDuration: time.Minute}
+	gwNATS, _, err := natsx.Connect(connect("gateway"), tel.Logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(gwNATS.Close)
+	gw, err := gatewayapp.New(gwCfg, gatewayapp.Deps{
+		Telemetry: tel, Auth: s.keys.Verifier, Inventory: dial(lis.Addr().String()), NATS: gwNATS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = gw.Close() })
+	gwHTTP := httptest.NewServer(gw.HTTPHandler)
+	t.Cleanup(gwHTTP.Close)
+
 	return &env{
-		orderURL: orderHTTP.URL, inventoryURL: invHTTP.URL, notificationURL: notifHTTP.URL, customerURL: custHTTP.URL,
+		gatewayURL: gwHTTP.URL,
+		orderURL:   orderHTTP.URL, inventoryURL: invHTTP.URL, notificationURL: notifHTTP.URL, customerURL: custHTTP.URL,
 		paymentURL: payHTTP.URL, cards: cards, shippingURL: shipHTTP.URL, cartURL: cartHTTP.URL,
 		spans: spans, keys: s.keys, nats: s.nats, stopInv: inv.GRPCServer.Stop, stopCustomer: cust.GRPCServer.Stop,
 		profiles: map[string]bool{},
