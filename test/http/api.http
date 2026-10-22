@@ -7,6 +7,7 @@
 ###   make token SUB=ops ROLES=admin    -> @admin
 ### (they expire after an hour; TTL=24h make token ... for longer).
 
+@gateway = http://localhost:8000
 @order = http://localhost:8080
 @inventory = http://localhost:8081
 @notification = http://localhost:8082
@@ -155,7 +156,78 @@ Content-Type: application/json
 
 { "items": [{ "product_id": "prod-mouse", "quantity": 1 }] }
 
-### ================================================================ 7. admin & ops
+### ================================================================ 7. the gateway
+### The one public entry point. /v1/* is the REST API above, proxied to the
+### owning service; /graphql is one API over all of them.
+
+### REST through the gateway (same as calling inventory directly)
+GET {{gateway}}/v1/products
+
+### My orders, newest first
+GET {{gateway}}/v1/orders?limit=5
+Authorization: Bearer {{alice}}
+
+### GraphQL: an order page in one round trip (order, inventory, payment,
+### shipping and notification behind it)
+POST {{gateway}}/graphql
+Authorization: Bearer {{alice}}
+Content-Type: application/json
+X-REQUEST-TYPE: GraphQL
+
+query OrderPage($id: ID!) {
+  order(id: $id) {
+    status totalCents failureReason
+    items { name quantity product { stock lowStock } }
+    payment { status amountCents }
+    shipment { status carrier trackingNumber nextStepAt }
+    notifications { kind message }
+  }
+}
+
+{ "id": "{{checkout.response.body.order_id}}" }
+
+### GraphQL: fill the cart and check out
+POST {{gateway}}/graphql
+Authorization: Bearer {{alice}}
+Content-Type: application/json
+X-REQUEST-TYPE: GraphQL
+
+mutation {
+  setCartItem(productId: "prod-mouse", quantity: 1) { subtotalCents }
+}
+
+###
+POST {{gateway}}/graphql
+Authorization: Bearer {{alice}}
+Content-Type: application/json
+X-REQUEST-TYPE: GraphQL
+
+mutation Checkout { checkout { id status totalCents } }
+
+### Live: the order as the saga moves it (server-sent events; the REST
+### Client shows the stream as it arrives). Browsers use the WebSocket.
+POST {{gateway}}/graphql
+Authorization: Bearer {{alice}}
+Content-Type: application/json
+Accept: text/event-stream
+
+{ "query": "subscription { orderUpdated(id: \"{{checkout.response.body.order_id}}\") { status payment { status } shipment { status trackingNumber } } }" }
+
+### Someone else's order is null, not an error (bob)
+POST {{gateway}}/graphql
+Authorization: Bearer {{bob}}
+Content-Type: application/json
+X-REQUEST-TYPE: GraphQL
+
+query { order(id: "{{checkout.response.body.order_id}}") { id } }
+
+### A forged token stops at the edge: 401
+GET {{gateway}}/v1/products
+Authorization: Bearer forged
+
+### The GraphQL IDE (open in a browser): {{gateway}}/playground
+
+### ================================================================ 8. admin & ops
 
 ### Low-stock alerts (admins only)
 GET {{notification}}/v1/notifications/admin

@@ -20,6 +20,10 @@ proto:
 	PATH="$(GOBIN):$$PATH" buf lint
 	PATH="$(GOBIN):$$PATH" buf generate
 
+## graphql: regenerate the gateway's GraphQL code after editing schema.graphqls
+graphql:
+	cd internal/gateway/adapter/graphql && go tool gqlgen generate --config gqlgen.yml
+
 ## fmt: format code
 fmt:
 	gofmt -w -s cmd internal pkg test
@@ -96,9 +100,14 @@ run-cart: keys
 run-notification: keys
 	$(LOCAL_ENV) go run ./cmd/notification
 
+## run-gateway: run the gateway locally (HTTP 8000; services on their default ports)
+run-gateway: keys
+	$(LOCAL_ENV) go run ./cmd/gateway
+
 ## up: build and start everything (services, Postgres, NATS, Grafana LGTM)
 up: keys
 	$(COMPOSE) up -d --build
+	@echo "gateway http://localhost:8000  (REST /v1/*, GraphQL /graphql, IDE /playground)"
 	@echo "order http://localhost:$${ORDER_PORT:-8080}  inventory :8081  notification :8082  customer :8083"
 	@echo "cart :8084  payment :8085  shipping :8086"
 	@echo "nats monitoring http://localhost:8222  grafana http://localhost:3000"
@@ -113,7 +122,7 @@ reset-db:
 
 ## logs: follow service logs
 logs:
-	$(COMPOSE) logs -f order inventory notification customer cart payment shipping
+	$(COMPOSE) logs -f gateway order inventory notification customer cart payment shipping
 
 ## smoke: run scripts/smoke.sh against the running stack (ROUNDS=n)
 smoke: keys
@@ -123,4 +132,4 @@ smoke: keys
 dashboard:
 	python3 scripts/gen-dashboard.py > deployments/grafana/dashboards/services.json
 
-.PHONY: help tools proto fmt vet test test-integration test-unit cover db-up psql build keys token run-inventory run-order run-customer run-payment run-shipping run-cart run-notification up down reset-db logs smoke dashboard
+.PHONY: help tools proto graphql fmt vet test test-integration test-unit cover db-up psql build keys token run-inventory run-order run-customer run-payment run-shipping run-cart run-notification run-gateway up down reset-db logs smoke dashboard

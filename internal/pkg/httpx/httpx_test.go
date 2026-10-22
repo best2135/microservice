@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -85,6 +86,23 @@ func TestAccessLog_RecordsStatus(t *testing.T) {
 	}
 	if line["status"] != float64(http.StatusTeapot) || line["level"] != "WARN" {
 		t.Errorf("unexpected log line: %v", line)
+	}
+}
+
+func TestAccessLog_KeepsStreamingWorking(t *testing.T) {
+	h := AccessLog(slog.New(slog.NewTextHandler(io.Discard, nil)))(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		f, ok := w.(http.Flusher) // as SSE handlers check
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("data: 1\n\n"))
+		f.Flush()
+	}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || !rec.Flushed {
+		t.Errorf("status %d, flushed %v: the recorder hid http.Flusher", rec.Code, rec.Flushed)
 	}
 }
 

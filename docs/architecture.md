@@ -1,8 +1,8 @@
 # Architecture
 
 This document explains **how the code is shaped and why**: the services and
-how they talk, the hexagonal architecture, every interface (port), the order
-saga and its compensations, delivery guarantees, authentication, error
+how they talk, the hexagonal architecture, the API gateway, every interface
+(port), the order saga and its compensations, delivery guarantees, authentication, error
 translation, observability and testing.
 
 The diagrams are [Mermaid](https://mermaid.js.org); GitHub, GitLab and most
@@ -14,7 +14,8 @@ editors render them.
 
 ```mermaid
 flowchart LR
-    client([client / browser])
+    client([web / mobile / bots])
+    gateway[gateway :8000<br/>REST proxy, GraphQL, live updates]
 
     subgraph sync [synchronous: REST + JWT, gRPC]
         cart[cart :8084]
@@ -34,7 +35,9 @@ flowchart LR
         CARTS[(CARTS)]
     end
 
-    client -->|REST| cart & order & customer & inventory & payment & shipping & notification
+    client -->|"REST, GraphQL, WebSocket / SSE"| gateway
+    gateway -->|"REST, as the caller"| cart & order & customer & inventory & payment & shipping & notification
+    gateway -->|gRPC GetProducts, batched| inventory
     cart -->|gRPC PlaceOrder, relays the user's JWT| order
     cart -->|gRPC GetProducts| inventory
     order -->|gRPC GetProducts| inventory
@@ -52,10 +55,12 @@ flowchart LR
     PAYMENTS -.-> order & inventory & shipping & notification
     SHIPMENTS -.-> order & notification
     CARTS -.-> notification
+    ORDERS & INVENTORY & PAYMENTS & SHIPMENTS -.->|plain subscription, live updates| gateway
 ```
 
 Solid arrows are calls (the caller waits); dotted arrows are events (nobody
-waits). Every service also has its own Postgres database, and everything
+waits). Clients only ever talk to the gateway (§3); locally the services'
+own ports are published too, for poking at one directly. Every service also has its own Postgres database, and everything
 sends logs, metrics and traces to Grafana over OTLP.
 
 | Service | Owns | Synchronous inbound | Publishes | Consumes |
@@ -67,6 +72,7 @@ sends logs, metrics and traces to Grafana over OTLP.
 | `cart` | carts | REST | `carts.expired` | — |
 | `customer` | profiles, addresses | REST; gRPC `GetCustomer` | — | — |
 | `notification` | sent messages | REST (read) | — | everything a customer (or admin) should hear about |
+| `gateway` | nothing | REST, GraphQL, WebSocket, SSE (the only public entry point) | — | order, stock, payment and shipment events (plain subscription, no durable state) |
 
 Two styles of communication, each where it fits:
 
@@ -159,7 +165,166 @@ wiring** of all seven services and run it in one process.
 
 ---
 
-## 3. The order saga
+## 3. The API gateway
+
+One public door. The gateway **owns no data and makes no business
+decisions**; it does three jobs for clients (the web app, the Android app,
+the ghost-shopper bots) and the edge chores every public API needs.
+
+```mermaid
+flowchart LR
+    c([client]) --> cors[CORS] --> dl[deadline] --> lim[body limit] --> guard{"Guard:<br/>token valid?<br/>under the rate limit?"}
+    guard -->|"401 / 429"| c
+    guard -->|"/v1/*"| proxy[reverse proxy] --> owner[the owning service]
+    guard -->|/graphql| gql[gqlgen resolvers] --> shop["shopclient: the services' REST APIs<br/>as the caller; products via gRPC, batched"]
+    guard -->|"/graphql (WebSocket, SSE)"| sub[orderUpdated] --> watcher[Watcher] --> shop
+    nats[(NATS events)] -.-> hub[live.Hub] -.-> watcher
+```
+
+| Job | How |
+|---|---|
+| **Route** | `/v1/orders` → order, `/v1/products` → inventory, … (`domain.Routes`). Nothing else is reachable: no service's `/readyz`, no internal endpoint. |
+| **Compose** | One GraphQL query instead of five REST calls: an order page needs order, payment, shipping, notification and inventory. |
+| **Push** | `orderUpdated` streams an order as the saga moves it, over WebSocket or server-sent events. No polling clients. |
+
+**The edge (`adapter/edge`), in order:**
+
+- **CORS** first, so browser preflights (which carry no token) are answered
+  before anything can reject them. Only `CORS_ALLOWED_ORIGINS` get CORS
+  headers. The same list gates WebSocket origins, against cross-site
+  WebSocket hijacking.
+- **Deadline**: a per-request read/write deadline. The `http.Server` itself
+  has *no* `ReadTimeout`/`WriteTimeout`, because those also apply to
+  hijacked WebSocket connections and SSE streams and would kill every live
+  subscription after a few seconds. Streams get their deadlines cleared
+  instead.
+- **Body limit**: the same 1 MiB the services accept.
+- **Guard**: a valid token puts the user in the context; no token passes
+  anonymously (the catalogue is public, the services answer 401 for the
+  rest); an invalid token is refused here with 401. The **rate limit**
+  (token bucket, `core/ratelimit`) is keyed by user, or by client IP when
+  anonymous, and bad tokens count against the IP first, so a flood of junk
+  tokens is throttled like anything else.
+
+**Why check tokens at the gateway when every service checks them too?**
+Defence in depth. Junk stops at the edge and never costs a service anything,
+and the rate limit needs to know who is calling. But the services stay
+authoritative: the proxy forwards `Authorization` untouched and each service
+verifies it again, so a bug in the gateway, or a request that bypasses it
+inside the network, still meets a lock.
+
+### REST: a reverse proxy
+
+`httputil.ReverseProxy`, one per route, with the headers a gateway owns:
+
+- `X-Forwarded-For` is set from the TCP peer. `Rewrite` (unlike the old
+  `Director`) drops any the client sent, so it can't be spoofed.
+- `X-Request-ID` and `traceparent` are carried on, so one trace runs from
+  the client through the gateway into the service.
+- An absolute `Location` pointing at an internal host
+  (`http://order:8080/v1/orders/42`) is rewritten to a path the client can
+  follow through the gateway.
+- An unreachable service is a `502` with `Retry-After`, as problem JSON.
+
+### GraphQL: one round trip instead of five
+
+Schema-first with gqlgen: [`schema.graphqls`](../internal/gateway/adapter/graphql/schema.graphqls)
+is the contract for the web and Android apps; `make graphql` regenerates the
+executor. The GraphQL types are bound straight to the core's read model
+(`core/domain`), even the enums, so resolvers return domain values.
+
+```graphql
+query OrderPage($id: ID!) {
+  order(id: $id) {                         # order service
+    status totalCents
+    items { name product { stock } }       # inventory (gRPC, batched)
+    payment { status }                     # payment service
+    shipment { status trackingNumber }     # shipping service
+    notifications { message }              # notification service
+  }
+}
+```
+
+- **Resolvers call the public REST APIs as the caller.** The gateway can't
+  see or do anything the user couldn't, so authorization stays where the
+  data is: someone else's order is `null` because the *order service* says
+  404, not because the gateway knows the rule.
+- **The N+1 problem and DataLoader.** 20 orders × 3 items asking for
+  `product` would be 60 calls. gqlgen resolves those fields concurrently, so
+  a per-response loader collects the IDs for 2 ms and makes **one**
+  `GetProducts` call. Notifications are fetched once per response too.
+  Loaders live for one response, so they double as a cache that can't go
+  stale.
+- **Null vs error.** "Not there (yet)" is `null`: a payment the payment
+  service hasn't seen, an order that isn't yours. Failures are errors with
+  `extensions.code` (`UNAUTHENTICATED`, `FORBIDDEN`, `NOT_FOUND`,
+  `BAD_USER_INPUT`, `CONFLICT`, `UNAVAILABLE`), carrying the service's own
+  message ("coupon used up"). Anything unexpected becomes `INTERNAL`
+  "internal error"; the details are logged, never sent.
+- **Limits.** A complexity limit refuses queries that would fan out too far.
+  Introspection and the `/playground` IDE are switchable by environment.
+- **Evolving the schema.** Add fields; never remove or rename one that
+  shipped, deprecate it. A phone may run a months-old app.
+
+### Live updates: `orderUpdated`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as client
+    participant W as gateway: Watcher
+    participant H as live.Hub
+    participant N as NATS
+    participant S as services
+    C->>W: subscribe orderUpdated(o1)<br/>(WebSocket: token in connection_init)
+    W->>H: Subscribe(o1)
+    W->>S: read order, payment, shipment as the caller
+    W-->>C: next: PENDING
+    S->>N: inventory.stock_reserved {order o1}
+    N->>H: Notify(o1)
+    H->>W: signal
+    W->>S: read again
+    W-->>C: next: AWAITING_PAYMENT
+    S->>N: shipments.shipped {order o1}
+    N->>H: Notify(o1)
+    W->>S: read: order still CONFIRMED (order service hasn't applied it yet)
+    Note over W: settle: read once more 500 ms after an event
+    W->>S: read: SHIPPED
+    W-->>C: next: SHIPPED
+```
+
+- **Events say "look again", not "here's the new state".** The watcher
+  re-reads as the user, so ownership and the shape of the answer stay the
+  services' business, and an event's payload never has to match what the
+  client sees.
+- **Subscribe, then read.** A change between the two still produces a
+  signal; in the other order it could be lost.
+- **The settle read.** An event can arrive before the service it concerns
+  has applied it. Some transitions (AWAITING_PAYMENT, SHIPPED, DELIVERED)
+  have no order event of their own; the order service applies another
+  service's event. A second read 500 ms after an event catches up. Only
+  changes the client can see (status, payment, shipment) are pushed.
+- **Signals coalesce.** Each watcher's channel holds one pending signal and
+  `Notify` never blocks, so a burst of events for a slow client is one
+  re-read, not a backlog.
+- **Polling as a safety net.** A live order is also re-read every 5 s, so a
+  missed event (NATS down, or not configured) only delays an update.
+  Finished orders aren't polled; their late changes (a refund after a
+  cancel) still arrive by event.
+- **Plain NATS subscriptions, not JetStream consumers.** Messages published
+  to a stream's subjects also reach ordinary subscribers. The gateway wants
+  "something just happened", not a durable backlog to replay after a
+  restart, so it keeps no consumer state, every replica hears every event,
+  and its NATS user may only subscribe.
+- **Ending.** When the client unsubscribes or disconnects, after 30
+  minutes, or when the token expires (the re-read gets 401). On shutdown the
+  server's base context is cancelled, because `http.Server.Shutdown`
+  neither waits for nor closes hijacked WebSocket connections; clients
+  reconnect to another replica.
+
+---
+
+## 4. The order saga
 
 An order touches four services' data (order, inventory, payment, shipping),
 and there is no transaction spanning four databases. A **saga** replaces it:
@@ -268,7 +433,7 @@ stateDiagram-v2
 2. **Failures only before confirmation.**
 3. **Terminal is terminal.** A parcel moving for a cancelled order is a
    **Conflict**: logged at ERROR and counted (`orders.saga.conflicts`),
-   because a human must look (see the race in §10).
+   because a human must look (see the race in §11).
 
 Concurrent handlers for one order (e.g. `stock_reserved` and
 `payments.succeeded` on different workers) are serialised by **optimistic
@@ -355,7 +520,7 @@ the order from inside `Charge`.
 
 ---
 
-## 4. Events: the outbox, delivery guarantees, workers
+## 5. Events: the outbox, delivery guarantees, workers
 
 ### The transactional outbox
 
@@ -437,7 +602,7 @@ ack. Repeats are harmless at every layer:
 
 ---
 
-## 5. Interface catalogue
+## 6. Interface catalogue
 
 Ports are listed per service; implementations in parentheses are test
 doubles.
@@ -458,6 +623,9 @@ doubles.
 | cart | `CartRepository` | driven | memory, postgres | optimistic-locked (two tabs can't clobber each other) |
 | customer | `CustomerService`, `CustomerRepository` | both | service, memory, postgres | `Lookup` for trusted internal callers, `Get` with an actor for the REST API |
 | notification | `Recipients`, `Sender` | driven | customer gRPC client, `logsender` | who to tell and how; an SES/SMTP adapter would replace the log sender |
+| gateway | `Shop` | driven | `shopclient.Client`, (`fakeShop`) | everything the gateway asks of the services, as the caller; translates HTTP statuses and gRPC codes into domain errors that keep the service's own message |
+| gateway | `Changes` | driven | `live.Hub` (fed by `orderevents`) | "order X may have changed": the Watcher doesn't know NATS exists, and its tests drive it by hand |
+| gateway | `edge.Limiter` | driven | `ratelimit.Limiter` | the token bucket is pure Go with an injected clock; the edge only maps it to 429 + `Retry-After` |
 | all | `Clock`, `IDGenerator` | driven | `clock.System`, `id.Generator`, (fixed) | deterministic tests; `IDFor` derives stable IDs for idempotency keys |
 
 ### Shared platform (`internal/pkg`)
@@ -497,7 +665,7 @@ fails with `ERROR: deadlock detected (SQLSTATE 40P01)`.
 
 ---
 
-## 6. Authentication
+## 7. Authentication
 
 **Authentication** (who are you?) happens at the edge, in the driving
 adapter. **Authorization** (may you do this?) is a business rule, decided in
@@ -558,7 +726,7 @@ test caught a second cart getting the first cart's order back.)
 
 ---
 
-## 7. Error translation at each boundary
+## 8. Error translation at each boundary
 
 Errors are **sentinel values in each domain**, wrapped with context and
 matched with `errors.Is`. Each adapter owns exactly one mapping function, so
@@ -594,7 +762,7 @@ logged, never sent.
 
 ---
 
-## 8. Observability
+## 9. Observability
 
 All three signals go out over OTLP to the Collector in `grafana/otel-lgtm`.
 
@@ -620,6 +788,9 @@ activated. A real trace from the Docker stack, filtered to the hops:
   7877.0ms  shipping      publish shipments.delivered
 ```
 
+Through the gateway, the trace starts one hop earlier: the client's request,
+then a `graphql.mutation Checkout` span, then the calls above.
+
 That's 111 spans from 7 services, including every SQL statement and consumer
 step. `TestSagaIsOneTrace`, `TestCheckoutIsOneTrace` and `TestDelivered`
 assert it.
@@ -638,6 +809,9 @@ assert it.
 | `shipments.courier.moved` | | courier throughput |
 | `outbox.published`, `outbox.lag` | subject | commit → broker latency; grows during a broker outage |
 | `messaging.process.duration{outcome}`, `messaging.consumer.backlog{state}` | ack / retry / term / dead_letter | consumer health; a growing backlog means a stuck or slow service |
+| `gateway.graphql.operations{operation, outcome}` | query / mutation / subscription | GraphQL traffic and its error rate (operation *names* go on spans: clients choose them, so as labels they'd be unbounded) |
+| `gateway.subscriptions.active` | | live `orderUpdated` subscriptions |
+| `gateway.ratelimited{caller}` | user / anonymous | who's hitting the rate limit |
 
 Labels stay **low-cardinality**: no IDs, raw paths or error strings.
 
@@ -661,7 +835,7 @@ it worse (`TestOutboxBuffersWhileNATSDown`).
 
 ---
 
-## 9. Testing strategy
+## 10. Testing strategy
 
 | Layer | Technique | What it proves |
 |---|---|---|
@@ -672,7 +846,8 @@ it worse (`TestOutboxBuffersWhileNATSDown`).
 | Consumers | stub services | decoding every event, error → ack/retry/drop |
 | Auth | real keys | forged, expired, foreign, `alg: none`, HMAC-confusion tokens; 401/403; gRPC token relay |
 | HTTP / gRPC adapters | `httptest`, bufconn | contracts, status mapping, no leaks |
-| End-to-end | **all seven services** in one process: real TCP gRPC, embedded NATS, real tokens, memory and Postgres variants | the full saga to DELIVERED, out of stock, declines with compensation, cancels at every stage, tombstones, coupons, cart checkout and expiry, notifications, low-stock alerts, NATS outage mid-saga, restarts, one trace end to end |
+| Gateway | fake `Shop`, real WebSocket and SSE clients, `httptest` upstreams | batching (one product call per response), null vs error codes, no internal error leaks, complexity limit, subscriptions over both transports, refused tokens, the proxy's header and `Location` handling, rate limits per user and per IP |
+| End-to-end | **all seven services and the gateway** in one process: real TCP gRPC, embedded NATS, real tokens, memory and Postgres variants | the full saga to DELIVERED, out of stock, declines with compensation, cancels at every stage, tombstones, coupons, cart checkout and expiry, notifications, low-stock alerts, NATS outage mid-saga, restarts, one trace end to end; through the gateway: a GraphQL checkout followed live over a WebSocket to DELIVERED, SSE, REST pass-through, edge 401s and 429s |
 | Smoke | `scripts/smoke.sh` against Docker | all of the above, deployed |
 
 `go test -race ./...` needs no Docker (NATS runs in-process; Postgres tests
@@ -680,7 +855,7 @@ skip themselves). `make test-integration` adds the Postgres variants.
 
 ---
 
-## 10. Known trade-offs
+## 11. Known trade-offs
 
 - **Choreography's cost is visibility.** No single place lists the saga's
   steps; you read it off the event flow (or this document). An orchestrator
@@ -697,6 +872,15 @@ skip themselves). `make test-integration` adds the Postgres variants.
 - **Most gRPC is unauthenticated.** Only order's `PlaceOrder` checks a
   (relayed) user token; inventory and customer lookups trust the network.
   mTLS would close that.
+- **The rate limit is per gateway replica.** With N replicas a client gets
+  up to N× the rate. A shared limit needs a shared store (Redis) on the hot
+  path; usually not worth it until abuse says otherwise.
+- **The gateway is in every request's path.** It's stateless, so it scales
+  by adding replicas behind the load balancer; a live subscription lives on
+  one replica and reconnects to another if that one goes away.
+- **GraphQL gives up HTTP caching.** Everything is a `POST /graphql`, so
+  CDNs and browser caches can't help. Persisted queries over `GET` would
+  bring it back.
 - **Dev credentials** in `nats.conf`, `init.sql`, compose and `make keys`.
   Production: a secret manager, key rotation, short token lifetimes.
 - **Migrations at startup**, one Postgres and one NATS server: fine for one

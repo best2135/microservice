@@ -11,6 +11,7 @@ CUSTOMER_URL=${CUSTOMER_URL:-http://localhost:8083}
 PAYMENT_URL=${PAYMENT_URL:-http://localhost:8085}
 SHIPPING_URL=${SHIPPING_URL:-http://localhost:8086}
 CART_URL=${CART_URL:-http://localhost:8084}
+GATEWAY_URL=${GATEWAY_URL:-http://localhost:8000}
 ROUNDS=${1:-1}
 
 token() { go run ./cmd/tokengen token -sub "$1" ${2:+-roles "$2"}; }
@@ -48,10 +49,14 @@ status_is() { as "$SMOKE" "$ORDER_URL/v1/orders/$1" | grep -q "\"status\":\"$2\"
 payment_is() { as "$SMOKE" "$PAYMENT_URL/v1/payments?order_id=$1" | grep -q "\"status\":\"$2\""; }
 shipment_is() { as "$SMOKE" "$SHIPPING_URL/v1/shipments?order_id=$1" | grep -q "\"status\":\"$2\""; }
 notified() { as "$SMOKE" "$NOTIFICATION_URL/v1/notifications" | grep -q "\"order_id\":\"$1\",\"kind\":\"$2\""; }
+# gql <token> <json body>: a GraphQL request through the gateway.
+gql() { as "$1" -X POST "$GATEWAY_URL/graphql" -d "$2"; }
+gql_status_is() { gql "$SMOKE" '{"query":"query($id:ID!){order(id:$id){status}}","variables":{"id":"'"$1"'"}}' | grep -q "\"status\":\"$2\""; }
 
 # Containers report "started" before the services finish migrating.
 for _ in $(seq 60); do
-  curl -sf -o /dev/null "$ORDER_URL/readyz" && curl -sf -o /dev/null "$NOTIFICATION_URL/readyz" && break
+  curl -sf -o /dev/null "$ORDER_URL/readyz" && curl -sf -o /dev/null "$NOTIFICATION_URL/readyz" &&
+    curl -sf -o /dev/null "$GATEWAY_URL/readyz" && break
   sleep 0.5
 done
 
@@ -123,6 +128,33 @@ for ((i = 1; i <= ROUNDS; i++)); do
   eventually "checked-out order confirmed"        status_is "$cid" CONFIRMED
   expect 400 "cart is empty after checkout"       -X POST -H "Authorization: Bearer $SMOKE" "$CART_URL/v1/cart/checkout"
 
+  # --- the gateway: the same shop through the one public entry point
+  expect 200 "gateway: REST proxied (catalogue)"   "$GATEWAY_URL/v1/products"
+  expect 401 "gateway: forged token stops at the edge" -H "Authorization: Bearer forged" "$GATEWAY_URL/v1/products"
+  expect 404 "gateway: internal paths aren't routed" "$GATEWAY_URL/v1/internal"
+  expect 200 "gateway: GraphQL query"             -X POST "$GATEWAY_URL/graphql" -H 'Content-Type: application/json' \
+    -d '{"query":"{ products { id name stock lowStock } }"}'
+  gql "$SMOKE" '{"query":"mutation { setCartItem(productId: \"'"$gid"'\", quantity: 1) { subtotalCents } }"}' >/dev/null
+  gco=$(gql "$SMOKE" '{"query":"mutation Checkout { checkout { id status } }"}' | sed -E 's/.*"id":"([^"]+)".*/\1/')
+  eventually "gateway: GraphQL checkout confirmed"  gql_status_is "$gco" CONFIRMED
+  # Live: an SSE subscription pushes each status until the courier delivers.
+  live=/tmp/smoke-live.$$
+  curl -sN --max-time 60 -H "Authorization: Bearer $SMOKE" -H 'Accept: text/event-stream' -H 'Content-Type: application/json' \
+    -X POST "$GATEWAY_URL/graphql" -d '{"query":"subscription { orderUpdated(id: \"'"$gco"'\") { status } }"}' >"$live" &
+  live_pid=$!
+  eventually "gateway: subscription pushed DELIVERED live" grep -q '"DELIVERED"' "$live"
+  kill "$live_pid" 2>/dev/null || true
+  wait "$live_pid" 2>/dev/null || true
+  hidden=$(gql "$OTHER" '{"query":"query($id:ID!){order(id:$id){id}}","variables":{"id":"'"$gco"'"}}')
+  if [[ $hidden == *'"order":null'* ]]; then pass=$((pass + 1)); printf '  ok   %-50s\n' "gateway: someone else's order is null"
+  else fail=$((fail + 1)); printf '  FAIL %-50s %s\n' "gateway: someone else's order is null" "$hidden"; fi
+  # A burst well past the limit (40) from one caller gets 429s.
+  PROBE=$(token "ratelimit-probe-$i")
+  limited=$(for _ in $(seq 60); do curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $PROBE" "$GATEWAY_URL/v1/products" & done | grep -c 429 || true)
+  wait
+  if (( limited > 0 )); then pass=$((pass + 1)); printf '  ok   %-50s %s\n' "gateway: rate limit (429s in a burst of 60)" "$limited"
+  else fail=$((fail + 1)); printf '  FAIL %-50s\n' "gateway: rate limit (no 429 in a burst of 60)"; fi
+
   # --- notifications: every step that matters to the customer
   eventually "notified: confirmed"                notified "$oid" order_confirmed
   eventually "notified: cancelled"                notified "$oid" order_cancelled
@@ -134,6 +166,6 @@ for ((i = 1; i <= ROUNDS; i++)); do
   expect 200 "admins read alerts"                 -H "Authorization: Bearer $ADMIN" "$NOTIFICATION_URL/v1/notifications/admin"
 done
 
-rm -f /tmp/smoke.$$
+rm -f /tmp/smoke.$$ /tmp/smoke-live.$$
 echo "passed=$pass failed=$fail"
 [[ $fail == 0 ]]

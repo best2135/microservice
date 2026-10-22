@@ -1,8 +1,12 @@
-# Local stack: three services, their databases, a message broker and a
-# complete observability backend.
+# Local stack: the gateway, seven services, their databases, a message
+# broker and a complete observability backend.
 #
 #   make keys && make up          (or: docker compose -f deployments/docker-compose.yml up --build)
 #
+#   gateway            http://localhost:8000   the public entry point: /v1/* (REST), /graphql,
+#                                              /playground (GraphQL IDE)
+#
+# The services' own ports are published too, for poking at one directly:
 #   order API          http://localhost:8080   (override host port with ORDER_PORT)
 #   inventory API      http://localhost:8081   (gRPC on localhost:9091)
 #   notification API   http://localhost:8082
@@ -141,7 +145,7 @@ services:
       NATS_PASSWORD: cart-dev
       INVENTORY_GRPC_ADDR: inventory:9091
       ORDER_GRPC_ADDR: order:9090
-      ORDERS_PUBLIC_URL: http://localhost:${ORDER_PORT:-8080}
+      ORDERS_PUBLIC_URL: http://localhost:8000 # Location headers point at the gateway
       CART_TTL: 24h
       CART_EXPIRY_INTERVAL: 1m
     ports:
@@ -197,6 +201,40 @@ services:
       lgtm: { condition: service_started }
       nats: { condition: service_started }
       postgres: { condition: service_healthy }
+
+  # The public entry point. It owns no data: REST is proxied to the owning
+  # service, GraphQL calls the services' REST APIs as the caller, and live
+  # subscriptions are driven by NATS events (subscribe-only NATS user).
+  gateway:
+    <<: *service
+    build:
+      context: ..
+      dockerfile: build/package/Dockerfile
+      args: { SERVICE: gateway }
+    environment:
+      <<: *common-env
+      SERVICE_NAME: gateway
+      HTTP_ADDR: ":8000"
+      NATS_USER: gateway
+      NATS_PASSWORD: gateway-dev
+      ORDER_URL: http://order:8080
+      INVENTORY_URL: http://inventory:8081
+      NOTIFICATION_URL: http://notification:8082
+      CUSTOMER_URL: http://customer:8083
+      CART_URL: http://cart:8084
+      PAYMENT_URL: http://payment:8085
+      SHIPPING_URL: http://shipping:8086
+      INVENTORY_GRPC_ADDR: inventory:9091
+      CORS_ALLOWED_ORIGINS: http://localhost:5173 # the web app (M10)
+      RATE_LIMIT_RPS: "20"
+      RATE_LIMIT_BURST: "40"
+    ports:
+      - "8000:8000"
+    depends_on:
+      lgtm: { condition: service_started }
+      nats: { condition: service_started }
+      order: { condition: service_started }
+      inventory: { condition: service_started }
 
   # Message broker. JetStream keeps the ORDERS stream on the natsdata volume,
   # so events survive a broker restart. Users and permissions: nats/nats.conf.

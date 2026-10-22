@@ -1,8 +1,10 @@
 package e2e
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -196,6 +198,37 @@ func TestGateway_CheckoutFollowedLive(t *testing.T) {
 	if other.Order != nil {
 		t.Errorf("mallory sees gwen's order: %+v", other)
 	}
+}
+
+// TestGateway_SubscriptionOverSSE follows an order with server-sent events,
+// the subscription transport for clients without WebSockets. It runs the
+// gateway's whole middleware stack, every layer of which must let flushes
+// through.
+func TestGateway_SubscriptionOverSSE(t *testing.T) {
+	e := start(t)
+	o := e.placeOrder(t, "sam", `[{"product_id":"mouse","quantity":1}]`)
+
+	body, _ := json.Marshal(map[string]string{"query": `subscription { orderUpdated(id: "` + o.ID + `") { status } }`})
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, e.gatewayURL+"/graphql", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+e.keys.Token("sam"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status %d, content-type %q: %s", resp.StatusCode, ct, b)
+	}
+	lines := bufio.NewScanner(resp.Body)
+	for lines.Scan() {
+		if strings.HasPrefix(lines.Text(), "data: ") && strings.Contains(lines.Text(), `"CONFIRMED"`) {
+			return
+		}
+	}
+	t.Fatalf("stream ended before CONFIRMED: %v", lines.Err())
 }
 
 // TestGateway_OneTraceFromGraphQLToTheServices checks that tracing crosses

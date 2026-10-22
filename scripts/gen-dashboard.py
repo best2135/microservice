@@ -67,6 +67,19 @@ add("timeseries", "Courier & conflicts", [q(f"sum(rate(shipments_courier_moved_t
     desc="A conflict is an event that contradicts the order (e.g. shipped after cancel): needs a human.")
 y += 8
 
+row("Gateway — the public entry point (REST proxy, GraphQL, live subscriptions)")
+GW = 'service_name="gateway"'
+add("timeseries", "Requests by route & status", [q(f"sum by (http_route, http_response_status_code) (rate(http_server_request_duration_seconds_count{{{GW}}}[{R}]))", "{{http_route}} {{http_response_status_code}}")], 0, 6, 8, "reqps",
+    desc="/v1/... routes are proxied to the owning service; /graphql is the GraphQL API (WebSocket and SSE included).")
+add("timeseries", "GraphQL responses", [q(f"sum by (operation, outcome) (rate(gateway_graphql_operations_total[{R}]))", "{{operation}} {{outcome}}")], 6, 6, 8, "ops",
+    desc="One per query or mutation, and one per event a subscription pushes. error = at least one field failed (see extensions.code).")
+add("timeseries", "Live subscriptions & rate limiting", [q("sum(gateway_subscriptions_active) or vector(0)", "live subscriptions"),
+                                                        q(f"sum by (caller) (rate(gateway_ratelimited_total[{R}])) or vector(0)", "429s / s: {{caller}}")], 12, 6, 8, "short",
+    desc="Subscriptions are per replica. 429s by caller: user = over the per-user limit, anonymous = over the per-IP limit.")
+add("timeseries", "p95 upstream latency (gateway → services)", [q(f"histogram_quantile(0.95, sum by (le, server_address) (rate(http_client_request_duration_seconds_bucket{{{GW}}}[{R}])))", "{{server_address}}")], 18, 6, 8, "s",
+    desc="The gateway's own calls to each service: proxied requests and GraphQL resolvers.")
+y += 8
+
 row("HTTP — RED (otelhttp, labelled by ServeMux route)")
 add("timeseries", "Request rate by route", [q(f"sum by (service_name, http_route) (rate(http_server_request_duration_seconds_count[{R}]))", "{{service_name}} {{http_route}}")], 0, 8, 8, "reqps")
 add("timeseries", "Responses by status code", [q(f"sum by (service_name, http_response_status_code) (rate(http_server_request_duration_seconds_count[{R}]))", "{{service_name}} {{http_response_status_code}}")], 8, 8, 8, "reqps")
@@ -102,9 +115,9 @@ add("timeseries", "Consumer outcomes / s", [q(f"sum by (service_name, outcome) (
 y += 8
 
 row("Logs & traces")
-add("logs", "Service logs (click a trace_id to open the trace)", [{"expr": '{service_name=~"order|inventory|payment|shipping|cart|customer|notification"}', "queryType": "range"}], 0, 14, 12, ds=L,
+add("logs", "Service logs (click a trace_id to open the trace)", [{"expr": '{service_name=~"gateway|order|inventory|payment|shipping|cart|customer|notification"}', "queryType": "range"}], 0, 14, 12, ds=L,
     extra={"options": {"showTime": True, "wrapLogMessage": True, "enableLogDetails": True, "sortOrder": "Descending"}})
-add("table", "Recent order traces", [{"query": '{resource.service.name=~"order|cart" && kind=server && name=~"POST.*"}', "queryType": "traceql", "limit": 20, "tableType": "traces"}], 14, 10, 12, ds=T)
+add("table", "Recent order traces", [{"query": '{resource.service.name=~"gateway|order|cart" && kind=server && name=~"POST.*"}', "queryType": "traceql", "limit": 20, "tableType": "traces"}], 14, 10, 12, ds=T)
 
 json.dump({
     "uid": "microservice-overview", "title": "Microservice overview", "tags": ["microservice", "go"],
